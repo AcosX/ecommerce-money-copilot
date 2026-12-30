@@ -92,18 +92,18 @@ emc_start_and_check() {
   fi
   if emc_has_backend "$EMC_BASE/$rel"; then
     if [[ $EMC_ENABLE_UNITS == 1 ]]; then
-      systemctl enable --quiet "$EMC_SERVICE"
+      systemctl enable --quiet "$EMC_SERVICE" || return 1
     fi
-    systemctl restart "$EMC_SERVICE"
+    systemctl restart "$EMC_SERVICE" || return 1
     emc_wait_url "$EMC_API_HEALTH_URL" 30 || return 1
   else
     # Static-only release (no backend/): API must not keep serving old code,
     # nor be started at boot against a release without a backend.
     if systemctl is-active --quiet "$EMC_SERVICE"; then
-      systemctl stop "$EMC_SERVICE"
+      systemctl stop "$EMC_SERVICE" || return 1
     fi
     if [[ $EMC_ENABLE_UNITS == 1 ]] && systemctl is-enabled --quiet "$EMC_SERVICE" 2> /dev/null; then
-      systemctl disable --quiet "$EMC_SERVICE"
+      systemctl disable --quiet "$EMC_SERVICE" || return 1
     fi
     emc_wait_url "$EMC_STATIC_HEALTH_URL" 5 "$EMC_PUBLIC_HOST" || return 1
   fi

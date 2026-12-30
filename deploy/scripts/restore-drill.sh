@@ -23,10 +23,20 @@ if [[ -z $DUMP ]]; then
 fi
 [[ -n $DUMP && -f $DUMP ]] || emc_die "no dump found in $EMC_BACKUP_DIR"
 gzip -t "$DUMP" || emc_die "dump is corrupt: $DUMP"
+up=${DUMP%.sql.gz}.uploads.tar.gz
 sums=${DUMP%.sql.gz}.sha256
 if [[ -f $sums ]]; then
-  (cd "$(dirname -- "$DUMP")" && grep -F "$(basename -- "$DUMP")" "$sums" | sha256sum -c --quiet -) \
-    || emc_die "checksum mismatch: $DUMP"
+  (
+    cd -- "$(dirname -- "$DUMP")" || exit 1
+    # Require the dump entry and verify its companion if the manifest lists it.
+    # Keep spaces in filenames and accept both sha256sum text and binary markers.
+    awk -v dump="${DUMP##*/}" -v uploads="${up##*/}" '
+      { name = $0; sub(/^[^ ]+ [ *]/, "", name) }
+      name == dump { found = 1 }
+      name == dump || name == uploads
+      END { if (!found) exit 1 }
+    ' "./${sums##*/}" | sha256sum -c --quiet --strict -
+  ) || emc_die "checksum mismatch: $DUMP"
 fi
 
 sql() { mariadb --protocol=socket -N -B "$@"; }
@@ -39,22 +49,23 @@ sql -e "CREATE DATABASE \`$SCRATCH\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unico
 zcat -- "$DUMP" | mariadb --protocol=socket --default-character-set=utf8mb4 "$SCRATCH"
 
 counts() { # exact COUNT(*) per base table: "<table>\t<rows>"
-  local db=$1 t
+  local db=$1 t count
   sql -e "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='$db' AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME" \
     | while IFS= read -r t; do
-      printf '%s\t%s\n' "$t" "$(sql -e "SELECT COUNT(*) FROM \`$db\`.\`${t//\`/\`\`}\`")"
+      count=$(sql -e "SELECT COUNT(*) FROM \`$db\`.\`${t//\`/\`\`}\`") || return 1
+      printf '%s\t%s\n' "$t" "$count"
     done
 }
-src=$(counts "$EMC_DB_NAME")
-dst=$(counts "$SCRATCH")
+src=$(counts "$EMC_DB_NAME") || emc_die "failed to count rows in $EMC_DB_NAME"
+dst=$(counts "$SCRATCH") || emc_die "failed to count rows in $SCRATCH"
 tables=$(printf '%s' "$src" | grep -c . || true)
 rows=$(printf '%s\n' "$src" | awk -F'\t' '{s+=$2} END {print s+0}')
 
 uploads_note=none
-up=${DUMP%.sql.gz}.uploads.tar.gz
 if [[ -f $up ]]; then
-  if entries=$(tar -tzf "$up" | grep -vc '/$'); then :; fi
-  uploads_note="tar-ok files=${entries:-0}"
+  entries=$(tar -tzf "$up" | awk '!/\/$/ { n++ } END { print n+0 }') \
+    || emc_die "invalid uploads archive: $up"
+  uploads_note="tar-ok files=$entries"
 fi
 
 if [[ $src == "$dst" ]]; then
