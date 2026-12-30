@@ -21,6 +21,11 @@
   function level(id){return LEVELS.find(l=>l.id===id);}
   function kitIds(id,platform){const kits=level(id)?.kits||{};return [...(kits.both||[]),...(kits[platform]||[])];}
   function rewards(id,platform){const reward=level(id)?.reward;if(reward==='score')return [{id:'score',name:'选品单模板（小红书 + 拼多多）',url:SCORE_URL,external:false}];if(reward==='competitor')return platform==='xiaohongshu'?[{id:'xhs-competitor-analyzer',name:SKILLS['xhs-competitor-analyzer']}]:[];const key=reward==='keyword'?(platform==='pinduoduo'?'pdd-keyword-title':'xhs-keyword-topic'):reward==='ads'?(platform==='pinduoduo'?'pdd-ads-doctor':'xhs-ads-doctor'):null;return key?[{id:key,name:SKILLS[key]}]:[];}
+  // Keep the review result locally even if the subsequent list refresh fails.
+  function submittedArtifact(project,level,draft,review){
+    const status=['approved','rejected'].includes(review.status)?review.status:'submitted';
+    return {...draft,id:review.artifact_id||draft.id,project_id:project.id,artifact_type:level.type,origin:'formal',status};
+  }
   function progress(project,artifacts=[],verifications=[]){
     // A successful formal submission, not an AI/human approval, opens the next lesson.
     // Backend-reviewed "approved" and "rejected" artifacts also prove a prior submission.
@@ -63,5 +68,5 @@
     if(task.id==='L4'&&!groups.listing?.length&&!validListingUrl(listingUrl))return '请提供在售截图或商品链接。';
     return null;
   }
-  return {PLATFORMS,AGENTS,SKILLS,LEVELS,GROWTH,LISTING_TOOLS,SCORE_URL,level,kitIds,rewards,progress,brief,validateFiles,validateDelivery,validListingUrl};
+  return {PLATFORMS,AGENTS,SKILLS,LEVELS,GROWTH,LISTING_TOOLS,SCORE_URL,level,kitIds,rewards,submittedArtifact,progress,brief,validateFiles,validateDelivery,validListingUrl};
 });

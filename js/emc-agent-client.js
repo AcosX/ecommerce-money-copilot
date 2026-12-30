@@ -13,7 +13,9 @@
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this, function (root) {
   'use strict';
-  const cache = new Map(), loading = new Map();
+  const cache = new Map(), loading = new Map(), chatRevisions = new Map();
+  let nextRevision = 0;
+  const revision = key => chatRevisions.get(key) || 0;
   const identity = () => root.EmcSession?.current()?.player?.id || 'guest';
   const loggedIn = () => Boolean(root.EmcSession?.isLoggedIn() && identity() !== 'guest');
   const keyFor = id => identity() + ':' + String(id || 'guest');
@@ -28,13 +30,21 @@
       level: memory?.current_focus_level || 'L1', emotion: null
     };
   }
+  function updateMemory(key, memory) {
+    if (!memory) return true;
+    const next = view(memory);
+    if (cache.get(key)?.server_version > next.server_version) return false;
+    cache.set(key, next);
+    return true;
+  }
   async function sync(id, { signal, force = false } = {}) {
     const key = keyFor(id);
     if (!loggedIn()) return snapshot(id);
     if (!force && cache.has(key)) return cache.get(key);
     if (loading.has(key)) return loading.get(key);
+    const start = revision(key);
     const work = root.EmcApi.get('/api/agent/memory', { signal }).then(result => {
-      if (key === keyFor(id)) cache.set(key, view(result.memory));
+      if (key === keyFor(id) && start === revision(key)) updateMemory(key, result.memory);
       return cache.get(key) || null;
     }).finally(() => loading.delete(key));
     loading.set(key, work);
@@ -42,10 +52,14 @@
   }
   async function history(id, { signal } = {}) {
     if (!loggedIn()) return { items: [], next_before: null };
-    const requester = keyFor(id);
+    const requester = keyFor(id), request = ++nextRevision;
     const data = await root.EmcApi.get('/api/agent/memory?session_id=' + encodeURIComponent(id), { signal });
     if (requester !== keyFor(id)) return { items: [], next_before: null };
-    cache.set(requester, view(data.memory));
+    if (request < revision(requester) || !updateMemory(requester, data.memory)) {
+      return { items: [], next_before: null, stale: true };
+    }
+    // Equal server versions can still arrive out of order.
+    if (data.memory) chatRevisions.set(requester, request);
     const rows = (data.recent_conversation || []).filter(turn => turn.session_id === id);
     return {
       items: rows.map(turn => ({
@@ -107,7 +121,9 @@
     const result = native || await root.EmcApi.post('/api/agent/chat', body, { signal, timeoutMs: 45000 });
     if (!result || typeof result.reply !== 'string' || !result.reply.trim()) throw new Error('Agent 没有返回可显示的内容');
     if (requester !== keyFor(project)) throw new Error('账号或经营项目已切换');
-    if (result.memory) cache.set(requester, view(result.memory));
+    // A reply invalidates earlier reads even if it carries no memory snapshot.
+    chatRevisions.set(requester, ++nextRevision);
+    updateMemory(requester, result.memory);
     return {
       text: result.reply,
       avatar_spoken: Boolean(result.avatar_spoken),
@@ -121,7 +137,7 @@
       knowledge_citations: Array.isArray(result.knowledge_citations) ? result.knowledge_citations : [],
       roi_calculation: result.roi_calculation && typeof result.roi_calculation === 'object' ? result.roi_calculation : null,
       saved_artifact: result.saved_artifact && typeof result.saved_artifact === 'object' ? result.saved_artifact : null,
-      state: result.memory ? view(result.memory) : undefined,
+      state: result.memory ? cache.get(requester) : undefined,
     };
   }
   return {

@@ -32,6 +32,7 @@ function setup() {
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../emc-agent-client.js'), 'utf8'), root);
   return {
     client: root.EmcAgentClient, calls,
+    setGet: fn => { root.EmcApi.get = fn; },
     setNative: fn => { root.EmcAvatarAgent = { nativeReply: fn }; },
     setUser: value => { user = value; },
     setOnline: value => { online = value; },
@@ -188,4 +189,53 @@ test('native connection failure before dispatch allows text; dispatched failure 
   t.setNative(async()=>{throw new Error('native request failed');});
   await assert.rejects(t.client.transport({message:'重试'}),/native request failed/);
   assert.equal(t.calls.length,1);
+});
+
+test('未附带亲密度的回复也会使之前的历史和同步请求过期', async () => {
+  const t = setup();
+  let release;
+  const late = new Promise(resolve => { release = resolve; });
+  t.setGet(() => late);
+  const history = t.client.history('p'), sync = t.client.sync('p');
+  await t.client.transport({ message: '你好', context: { project_id: 'p' } });
+  release({
+    memory: { intimacy_score: 11, interactions_count: 1 },
+    recent_conversation: [{ session_id: 'p', user_message: '旧问题', reply: '旧回复' }]
+  });
+  const result = await history;
+  assert.equal(result.stale, true);
+  assert.equal(result.items.length, 0);
+  assert.equal(await sync, null);
+  assert.equal(t.client.snapshot('p'), null);
+});
+
+test('同版本历史乱序返回时保留更新的请求，其他项目不受影响', async () => {
+  const t = setup(), pending = [];
+  t.setGet(() => new Promise(resolve => pending.push(resolve)));
+  const first = t.client.history('p'), other = t.client.history('q'), last = t.client.history('p');
+  const result = score => ({ memory: { intimacy_score: score, interactions_count: 2 } });
+  pending[2](result(26));
+  await last;
+  pending[1](result(24));
+  pending[0](result(20));
+  assert.equal((await first).stale, true);
+  await other;
+  assert.equal(t.client.snapshot('p').affinity, 26);
+  assert.equal(t.client.snapshot('q').affinity, 24);
+});
+
+test('后续请求携带旧版本时不回退缓存，新版本可以正常调整亲密度', async () => {
+  const t = setup();
+  const setMemory = (score, version) => t.setGet(async () => ({
+    memory: { intimacy_score: score, interactions_count: version }
+  }));
+  setMemory(25, 2);
+  await t.client.sync('p');
+  setMemory(20, 1);
+  assert.equal((await t.client.history('p')).stale, true);
+  assert.equal((await t.client.sync('p', { force: true })).affinity, 25);
+  setMemory(24, 3);
+  await t.client.history('p');
+  assert.equal(t.client.snapshot('p').affinity, 24);
+  assert.equal(t.client.snapshot('p').server_version, 3);
 });

@@ -48,7 +48,7 @@
   }
 
   // 白名单重建数据，忽略未登记的 envelope 字段，绝不读取客户端认证标记。
-  function normalize(input) {
+  function normalizedCopy(input) {
     if (!isObject(input) || input.schema_version !== 1 || input.mode !== 'tutorial') invalid();
     if (typeof input.updated_at !== 'string' || !Number.isFinite(Date.parse(input.updated_at))) invalid();
     if (!isObject(input.position) || !LEVEL_IDS.includes(input.position.level_id) ||
@@ -76,8 +76,32 @@
         exercise_result: JSON.parse(JSON.stringify(level.exercise_result))
       };
     }
+    return output;
+  }
+
+  function normalize(input) {
+    const output = normalizedCopy(input);
     if (bytes(JSON.stringify(output)) > MAX_BYTES) invalid();
     return output;
+  }
+
+  // 只裁剪写入副本。读取和显式校验仍严格拒绝超限存档。
+  function serializeForSave(data) {
+    const full = JSON.stringify(data);
+    let size = bytes(full);
+    if (size <= MAX_BYTES) return full;
+    const game = data.levels.L1.exercise_result.shop_game_v1;
+    const chat = game?.npc_chat;
+    if (!Array.isArray(chat)) invalid();
+    // 数组括号保留。移除非末条记录时还会去掉一个逗号。
+    let first = 0;
+    while (size > MAX_BYTES && first < chat.length) {
+      size -= bytes(JSON.stringify(chat[first])) + (first + 1 < chat.length ? 1 : 0);
+      first++;
+    }
+    if (size > MAX_BYTES) invalid();
+    game.npc_chat = chat.slice(first);
+    return JSON.stringify(data);
   }
 
   function decode(raw) {
@@ -106,9 +130,12 @@
     }
 
     function save(input) {
-      let data;
-      try { data = normalize(input); } catch (_) { return { status: 'invalid' }; }
-      data.updated_at = new Date().toISOString();
+      let data, serialized;
+      try {
+        data = normalizedCopy(input);
+        data.updated_at = new Date().toISOString();
+        serialized = serializeForSave(data);
+      } catch (_) { return { status: 'invalid' }; }
       try {
         const storage = getStorage();
         const raw = storage.getItem(KEY);
@@ -121,7 +148,7 @@
           storage.setItem(KEY + '.recovery', raw);
         }
         if (previous.status === 'restored') storage.setItem(KEY + '.backup', raw);
-        storage.setItem(KEY, JSON.stringify(data));
+        storage.setItem(KEY, serialized);
         return { status: 'saved', data };
       } catch (_) { return { status: 'unavailable' }; }
     }

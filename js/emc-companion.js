@@ -43,10 +43,10 @@
   function depth(state,assessment){return assessment?.high_quality?'deep':state.patience<45?'focused':'standard';}
   function brief(task,status='ready',name='小商'){
     if(!task)return '六个经营环节已经完成。下一步是准备真实订单证据，首单核验开放后再提交。';
-    if(status==='pending')return '「'+task.name+'」的成果已经交回，目前还在确认中。我们可以先聊聊这次的判断和发现；确认通过后，我再陪你进入下一关。';
+    if(status==='pending')return '「'+task.name+'」的成果已提交，正在等待审核。确认通过后会计入经验。'+(task.id==='L6'?'可以先查看六关进度。':'现在就可以继续下一关。');
     if(status==='rejected')return '「'+task.name+'」还有材料需要补充。先看看任务卡里的反馈，我们一起把缺口补上，再交回来。';
     const lines={L1:'先和我聊预算、货源和每周能投入的时间，我们一起判断赛道、竞争与你的机会。',L2:'先说说你选品的方向、候选商品和手头的数据。我们比较需求、竞争和利润，决定权在你。',L3:'把商品和现在的素材说给我听。我们先确定主图要表达什么，再做优化前后的对比。',L4:'我们一起核对价格、库存、类目和配送。去平台上架后，记得带回工具记录和成功截图。',L5:'这次想说给哪种顾客听？先提炼卖点和真实依据，再自己确认发布内容。',L6:'先给我数据来源、时间范围和你已经试过的调整。我们区分事实与假设，再排出优化顺序。'};
-    return '这一步，我们做「'+task.name+'」。'+(lines[task.id]||'先看看任务要求，再一起拆解。')+' 做好后交回'+(task.deliverable||'对应成果')+'，确认通过再继续。';
+    return '这一步，我们做「'+task.name+'」。'+(lines[task.id]||'先看看任务要求，再一起拆解。')+' 做好后交回'+(task.deliverable||'对应成果')+'，提交后就可以继续。';
   }
   function perk(task){return [{title:'先验证最关键的假设',text:'围绕「'+(task?.name||'当前任务')+'」，写下你最拿不准的一件事，以及能支持或推翻它的证据。'},{title:'给判断留一个对照',text:'固定时间范围和其他条件，记录改动前后结果；没有数据就标注待验证。'},{title:'带着结论交成果',text:'把事实、判断、下一步分开写，再对照本关的材料要求补齐证据。'}];}
   function createStore(storage,scope){let lastKey=null,lastState=null;function read(){const key='emc-companion-practice-v1:'+encodeURIComponent(scope());if(key!==lastKey){lastKey=key;try{lastState=normalize(JSON.parse(storage.getItem(key)));}catch(_){lastState=create();}}return normalize(lastState);}function save(state){read();lastState=normalize(state);try{storage.setItem(lastKey,JSON.stringify(lastState));return true;}catch(_){return false;}}return {read,save};}
