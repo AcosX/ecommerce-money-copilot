@@ -33,6 +33,16 @@ def normalize_history(items: list[dict[str, Any]]) -> list[dict[str, str]]:
     ]
 
 
+_MONEY_FACTORS = {"万": 10_000, "w": 10_000, "千": 1000, "k": 1000, "百": 100, "亿": 100_000_000}
+_NUMBER = re.compile(r"-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?")
+_AMBIGUOUS_TAIL = re.compile(
+    r"(?!roi)[a-z]|[\d%％万亿千百十元块角刀]|毛(?!利)|分(?!析)"
+    r"|美[元金]|欧元|港[元币]|日元|英镑|韩元|泰铢"
+    r"|[,，.．、~～至到或/+\-—–]\s*[¥￥]?\s*[\d.,，]",
+    re.IGNORECASE,
+)
+
+
 def calculate_unit_roi(message: str) -> dict[str, Any] | None:
     """Read labelled amounts only; budgets, level numbers and days are not prices."""
     # One left-to-right scan consumes complete labels and each amount exactly once.
@@ -47,17 +57,32 @@ def calculate_unit_roi(message: str) -> dict[str, Any] | None:
     }
     label_pattern = "|".join(f"(?P<{key}>{value})" for key, value in labels.items())
     amount = r"\s*(?:(?:改为|改成|大概|每单|是|为|价|约|：|:)\s*)?[¥￥]?\s*"
-    pattern = rf"(?:{label_pattern}){amount}(?P<amount>-?\d+(?:\.\d+)?)(?P<rate>\s*[%％])?"
+    # Consume all numeric groups before validating them, including malformed grouping.
+    pattern = (
+        rf"(?:{label_pattern}){amount}(?P<number>-?\.?\d+(?:[.,，]\d+)*)"
+        r"\s*(?P<scale>[万亿千百kw])?\s*(?P<currency>元|块钱?)?\s*(?P<rate>[%％])?"
+    )
     values: dict[str, Decimal] = {}
     commission_is_rate = False
+    previous_end = 0
     for match in re.finditer(pattern, message, flags=re.IGNORECASE):
         key = next(key for key in labels if match.group(key) is not None)
         # Do not interpret an unknown qualified cost (e.g. 广告成本) as supply cost.
-        if key == "cost" and match.group(key) == "成本":
+        if key == "cost" and match.group(key) == "成本" and match.start() != previous_end:
             prefix = message[: match.start()]
             if prefix and re.search(r"[a-zA-Z\u4e00-\u9fff]$", prefix):
                 continue
-        values[key] = Decimal(match.group("amount"))
+        previous_end = match.end()
+        number = match.group("number")
+        if "," in number and "，" in number:
+            return None
+        number = number.replace("，", ",")
+        if not _NUMBER.fullmatch(number) or _AMBIGUOUS_TAIL.match(message[previous_end:].lstrip()):
+            return None
+        scale = (match.group("scale") or "").lower()
+        if match.group("rate") and (key != "commission" or scale or match.group("currency")):
+            return None
+        values[key] = Decimal(number.replace(",", "")) * _MONEY_FACTORS.get(scale, 1)
         if key == "commission":
             commission_is_rate = bool(match.group("rate"))
     price = values.get("price")
