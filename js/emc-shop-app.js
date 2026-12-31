@@ -44,15 +44,16 @@
   let skyState=K.sample(game.theme);
   const theme=()=>skyState.ui_theme;
   const rewardOwned=id=>game.side.some(side=>G.SIDE.find(t=>t.id===side).reward===id);
-  function saveStatus(status){
+  function saveStatus(status,note=''){
     const messages={empty:'小岛设置 · 当前浏览器保存',restored:'小岛设置 · 已恢复',saved:'小岛设置 · 已保存',recovered:'已恢复备份 · 原始存档会保留',corrupt:'存档损坏 · 操作后先备份原文再保存',unsupported:'存档来自更新版本 · 当前进度不会保存',unavailable:'保存失败 · 刷新可能丢失进度',recovery_full:'原始存档已保护 · 请先处理恢复副本',invalid:'数据格式异常 · 未覆盖存档'};
-    $('saveStatus').textContent=messages[status]||messages.unavailable;
+    $('saveStatus').textContent=(messages[status]||messages.unavailable)+note;
     $('saveRetry').hidden=!['unavailable','invalid'].includes(status);
     document.querySelector('.save-footer').classList.toggle('warning',!['empty','restored','saved'].includes(status));
   }
   function save(){
     if(futureGame){saveStatus('unsupported');return false;}
-    tutorial.levels.L1.exercise_result.shop_game_v1={...game,npc_chat:chatWasCloud?localChatHistory:game.npc_chat};
+    const chat=chatWasCloud?localChatHistory:game.npc_chat;
+    tutorial.levels.L1.exercise_result.shop_game_v1={...game,npc_chat:chat};
     G.MAIN.forEach(task=>{
       const level=tutorial.levels[task.level];
       if(game.main.includes(task.id))level.task_checks[task.id]=true;
@@ -60,9 +61,12 @@
       if(all){level.completed=true;if(task.level==='L1')S.L1_TASK_IDS.forEach(id=>{level.task_checks[id]=true});}
     });
     tutorial.position={level_id:G.current(game)?.level||'L6',view:panel==='quests'?'level':'town'};
-    const result=store.save(tutorial);if(result.status==='saved')tutorial=result.data;
-    saveStatus(result.status);
-    return result.status==='saved';
+    const result=store.save(tutorial);
+    if(result.status!=='saved'){saveStatus(result.status);return false;}
+    tutorial=result.data;
+    const kept=tutorial.levels.L1.exercise_result.shop_game_v1.npc_chat.length;
+    saveStatus('saved',kept===chat.length?'':kept?'，仅保留最近对话':'，对话未保存');
+    return true;
   }
   function setTheme(value){game.theme=value;renderTheme();save();}
   function renderTheme(){
@@ -279,7 +283,8 @@
     const before=growthStage(),result=G.complete(game,activeTask.id,answer);
     feedback={ok:result.ok,message:result.ok?result.why:result.reason};
     if(result.ok){
-      save();render();
+      const saved=save();render();
+      if(!saved){toast($('saveRetry').hidden?'挑战进度未保存，请查看存档提示':'挑战进度保存失败，暂存于本页，请重试保存');return;}
       const after=growthStage();audio.play(after>before?'upgrade':'reward');juice.burst($('sideButton'));toast(after>before?'小店升级！现在是 Lv.'+(after+1)+' '+G.STAGES[after].name:'支线挑战完成'+(result.reward?' · '+G.DECOR.find(d=>d.id===result.reward).name+' 已放入背包':''),after>before);
     }else{audio.play('wrong');renderQuests();}
   }
@@ -339,7 +344,7 @@
     // frame is delayed. Hidden clouds have no measurable width or height.
     updateNpcFrame(npcState);
   }
-  let visibleCompanionScope='',visibleCompanionLevel='';
+  let visibleCompanionScope='',visibleCompanionLevel='',chatRevision=0;
   const agentScopes=new Set();
   function serverAgentProject(){return (window.EmcSession?.isLoggedIn()?journey?.summary().project_id:null)||(window.EmcAgentClient?.guestAvailable()?'guest':null);}
   window.EmcAgentClient?.configure({contextProvider:()=>journey?.context()||{}});
@@ -347,11 +352,13 @@
   function syncServerCompanion(){
     const id=serverAgentProject(),scope=companionScope();if(!id||!window.EmcAgentClient||agentScopes.has(scope))return;
     agentScopes.add(scope);
-    Promise.all([window.EmcAgentClient.activity(id),window.EmcAgentClient.history(id)]).then(([state,history])=>{
-      if(scope!==companionScope()||sending)return;
+    const revision=chatRevision;
+    const isCurrent=()=>revision===chatRevision&&scope===companionScope();
+    Promise.all([window.EmcAgentClient.activity(id),window.EmcAgentClient.history(id)]).then(([,history])=>{
+      if(!isCurrent()||sending||history.stale)return;
       game.npc_chat=history.items.flatMap(turn=>[{role:'user',text:turn.message,source:'local-guide'},{role:'assistant',text:turn.reply.text,source:turn.reply.source}]);
-      renderSocialChat();if(panel==='companion')renderCompanion();
-    }).catch(()=>{if(scope===companionScope())toast('伙伴云端存档暂未接通，发送消息时会重试。');});
+      renderSocialChat();if(panel==='companion')renderCompanion();if(panel==='history')renderChatHistory();
+    }).catch(()=>{if(isCurrent())toast('伙伴云端存档暂未接通，发送消息时会重试。');});
   }
   async function refreshEmotion(){
     const id=serverAgentProject(),scope=companionScope();if(!id||document.hidden||sending||!window.EmcAgentClient)return;
@@ -361,7 +368,17 @@
   document.addEventListener('visibilitychange',()=>{if(document.hidden)window.EmcAgentClient?.pause(serverAgentProject());else refreshEmotion();});
   function currentCompanionTask(){const task=journey?.currentTask?.()||journey?.progress().current;return task?{...task,name:task.title,required_evidence:task.slots.filter(s=>s.required).map(s=>s.label)}:null;}
   function readCompanion(){
-    const scope=companionScope();if(scope!==visibleCompanionScope){if(chatWasCloud)game.npc_chat=localChatHistory;if(serverAgentProject()){if(!chatWasCloud)localChatHistory=game.npc_chat;game.npc_chat=[];chatWasCloud=true;}else chatWasCloud=false;agentScopes.delete(scope);visibleCompanionScope=scope;companionFeedback=null;companionQuote='';perkExpanded=false;}
+    const scope=companionScope();
+    if(scope!==visibleCompanionScope){
+      chatRevision++;
+      if(chatWasCloud)game.npc_chat=localChatHistory;
+      if(serverAgentProject()){
+        if(!chatWasCloud)localChatHistory=game.npc_chat;
+        game.npc_chat=[];chatWasCloud=true;
+      }else chatWasCloud=false;
+      agentScopes.delete(scope);visibleCompanionScope=scope;
+      companionFeedback=null;companionQuote='';perkExpanded=false;
+    }
     const level=currentCompanionTask()?.id||'first_order';if(level!==visibleCompanionLevel){visibleCompanionLevel=level;companionFeedback=null;companionQuote='';perkExpanded=false;}
     if(serverAgentProject()){syncServerCompanion();const practice=M.enter(companionStore.read(),level),live=window.EmcAgentClient?.snapshot(serverAgentProject());return {...practice,affinity:live?.affinity??practice.affinity,patience:live?.patience??practice.patience,source:live?'server':'local-practice'};}
     const agent=window.EmcAgentClient?.snapshot(journey?.summary().project_id);if(agent)return {...M.enter(companionStore.read(),level),...agent};const previous=companionStore.read(),next=M.enter(previous,level);if(previous.level!==next.level)companionSaveOk=window.EmcSession?.isLoggedIn()?true:companionStore.save(next);return next;
@@ -455,7 +472,13 @@
       if(nearBottom)host.scrollTop=host.scrollHeight;
     }
   }
-  function appendChat(role,text,source,meta){if(meta&&typeof text==='string'){chatTurnMeta.set(text.trim(),meta);chatMetaEpoch++;}game.npc_chat=C.history([...game.npc_chat,{role,text,source,time:Date.now()}],8000);if(!chatWasCloud&&!window.EmcSession?.isLoggedIn())save();renderSocialChat();if(panel==='history')renderChatHistory();}
+  function appendChat(role,text,source,meta){
+    chatRevision++;
+    if(meta&&typeof text==='string'){chatTurnMeta.set(text.trim(),meta);chatMetaEpoch++;}
+    game.npc_chat=C.history([...game.npc_chat,{role,text,source,time:Date.now()}],8000);
+    if(!chatWasCloud&&!window.EmcSession?.isLoggedIn())save();
+    renderSocialChat();if(panel==='history')renderChatHistory();
+  }
   window.EmcOpenCompanionChat=(message,{send=false}={})=>{
     const dock=document.querySelector('.copilot-dock');
     window.EmcChatMedia?.show();

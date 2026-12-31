@@ -55,7 +55,7 @@ test('白名单过滤客户端身份、认证和未知关卡字段', () => {
   const data = Save.createDefault();
   data.verified = true;
   data.roles = ['reviewer'];
-  data.token = 'not-a-real-token';
+  data.token = 'x';
   data.levels.L1.approved = true;
   data.levels.L7 = { approved: true };
   const normalized = Save.normalize(data);
@@ -191,4 +191,54 @@ test('读取和白名单标准化不会修改传入数据', () => {
   const normalized = Save.normalize(data);
   normalized.levels.L2.exercise_result.values.push(2);
   assert.deepEqual(data.levels.L2.exercise_result.values, [1]);
+});
+
+test('写入时按完整 UTF-8 存档裁剪最早对话，保留原对象、其他进度和有效备份', () => {
+  const { storage, store } = fixture();
+  const data = Save.createDefault();
+  assert.equal(store.save(data).status, 'saved');
+  const prior = storage.getItem(Save.KEY);
+  data.levels.L2.exercise_result = { report: '调研'.repeat(1200) };
+  data.levels.L1.task_checks.opportunity = true;
+  const chat = Array.from({ length: 5 }, (_, i) => ({
+    role: 'assistant', text: i + '中"\n🍎'.repeat(1400)
+  }));
+  const game = { theme: 'night', placements: [{ id: 'cat' }], npc_chat: chat };
+  data.levels.L1.exercise_result.shop_game_v1 = game;
+  assert.ok(Buffer.byteLength(JSON.stringify(data)) > Save.MAX_BYTES);
+  const result = store.save(data);
+  assert.equal(result.status, 'saved');
+  const raw = storage.getItem(Save.KEY);
+  assert.ok(Buffer.byteLength(raw) <= Save.MAX_BYTES);
+  assert.equal(storage.getItem(Save.KEY + '.backup'), prior);
+  assert.equal(game.npc_chat.length, 5);
+  assert.deepEqual(store.load().data, result.data);
+  const kept = result.data.levels.L1.exercise_result.shop_game_v1.npc_chat;
+  assert.ok(kept.length > 0 && kept.length < chat.length);
+  const expected = structuredClone(data);
+  expected.updated_at = result.data.updated_at;
+  expected.levels.L1.exercise_result.shop_game_v1.npc_chat = chat.slice(-kept.length);
+  assert.deepEqual(result.data, expected);
+  expected.levels.L1.exercise_result.shop_game_v1.npc_chat = chat.slice(-kept.length - 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(expected)) > Save.MAX_BYTES);
+});
+
+test('恰好 64 KiB 不裁剪，超出一个字节可舍弃全部聊天，其他数据单独超限时保护原存档', () => {
+  const { storage, store } = fixture();
+  const data = Save.createDefault(), content = data.levels.L1.exercise_result;
+  content.shop_game_v1 = { npc_chat: [{ role: 'user', text: '问' }] };
+  content.notes = '';
+  content.notes = 'a'.repeat(Save.MAX_BYTES - Buffer.byteLength(JSON.stringify(data)));
+  assert.equal(store.save(data).status, 'saved');
+  const exact = storage.getItem(Save.KEY);
+  assert.equal(Buffer.byteLength(exact), Save.MAX_BYTES);
+  assert.deepEqual(store.load().data.levels.L1.exercise_result, content);
+  content.notes += 'b';
+  assert.equal(store.save(data).status, 'saved');
+  assert.deepEqual(store.load().data.levels.L1.exercise_result.shop_game_v1.npc_chat, []);
+  const before = storage.getItem(Save.KEY);
+  content.notes += 'c'.repeat(100);
+  assert.equal(store.save(data).status, 'invalid');
+  assert.equal(storage.getItem(Save.KEY), before);
+  assert.equal(storage.getItem(Save.KEY + '.backup'), exact);
 });

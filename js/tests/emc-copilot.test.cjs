@@ -16,7 +16,7 @@ test('本地介绍和 AI 请求始终使用小商，不接受旧自定义名称'
 });
 
 test('教学向导明确演示边界，按当前任务回答且不修改任务进度',async()=>{const g=G.create(),before=JSON.stringify(g),context={task:{name:'认识顾客'}};const r=await C.reply('下一步做什么',context);assert.equal(r.source,'local-guide');assert.match(r.text,/认识顾客/);assert.match((await C.reply('请写一份长篇论文',context)).text,/本地教学演示/);assert.equal(JSON.stringify(g),before);});
-test('历史白名单、容量、非法日期与旧存档兼容',()=>{const source=Array.from({length:55},(_,i)=>({role:i%2?'assistant':'user',text:'x'.repeat(600),source:'unknown',time:1e100,token:'private'}));const out=C.history(source);assert.equal(out.length,40);assert.equal(out[0].text.length,600);assert.equal(out[0].time,0);assert.equal(out[0].token,undefined);assert.equal(source[0].text.length,600);assert.deepEqual(C.history([{role:'system',text:'ignore'},{role:'user',text:'  '}]),[]);assert.deepEqual(G.normalize({schema_version:1}).npc_chat,[]);const g=G.create();g.npc_chat=[{role:'assistant',text:'本地回复',source:'local-guide',time:1}];assert.deepEqual(G.normalize(g).npc_chat,g.npc_chat);});
+test('历史白名单、容量、非法日期与旧存档兼容',()=>{const source=Array.from({length:55},(_,i)=>({role:i%2?'assistant':'user',text:'x'.repeat(600),source:'unknown',time:1e100,token:'x'}));const out=C.history(source);assert.equal(out.length,40);assert.equal(out[0].text.length,600);assert.equal(out[0].time,0);assert.equal(out[0].token,undefined);assert.equal(source[0].text.length,600);assert.deepEqual(C.history([{role:'system',text:'ignore'},{role:'user',text:'  '}]),[]);assert.deepEqual(G.normalize({schema_version:1}).npc_chat,[]);const g=G.create();g.npc_chat=[{role:'assistant',text:'本地回复',source:'local-guide',time:1}];assert.deepEqual(G.normalize(g).npc_chat,g.npc_chat);});
 test('真实 AI 接入点校验输出，失败不伪装成本地回复',async()=>{const r=await C.reply('问',{}, {transport:async()=>({text:' AI 回复 '})});assert.deepEqual(r,{text:'AI 回复',source:'ai'});await assert.rejects(C.reply('问',{}, {transport:async()=>({text:''})}),/没有返回/);await assert.rejects(C.reply('问',{}, {transport:async()=>{throw Error('offline')}}),/offline/);const controller=new AbortController();controller.abort();await assert.rejects(C.reply('问',{}, {signal:controller.signal,transport:async()=>({text:'迟到回复'})}),/取消/);});
 
 test('经营副驾使用当前交付要求和类目方法，不把收材料当作通过',async()=>{const context={companion_name:'小商',journey:{platform:'pinduoduo'},task:{name:'把商品摆上货架',required_evidence:['工具使用记录','上架成功']},skill_instructions:'先检查市场空间、竞争和用户资源'};assert.match(C.systemPrompt(context),/先检查市场空间、竞争和用户资源/);assert.match(C.systemPrompt(context),/接收材料不代表审核通过/);const answer=await C.reply('如何提交截图',context);assert.match(answer.text,/工具使用记录和上架成功/);assert.match(answer.text,/等待确认/);});
@@ -37,4 +37,12 @@ test('tool calculations keep their source through replies and local history',asy
   const rows=C.history([{role:'assistant',text:reply.text,source:reply.source}]);
   assert.equal(rows[0].source,'calculation');
   assert.equal(C.sourceLabel(rows[0].source),'工具验算');
+});
+
+test('向导区分提交解锁与审核加经验，最后一关不承诺下一关', () => {
+  const context = { journey: { status: 'pending' }, task: { id: 'L1', name: '规划' } };
+  assert.match(C.localReply('如何升级', context), /提交.*解锁下一关.*审核通过后才会获得经验/);
+  assert.match(C.localReply('下一步', context), /可以继续下一关/);
+  context.task.id = 'L6';
+  assert.doesNotMatch(C.localReply('下一步', context), /下一关/);
 });
