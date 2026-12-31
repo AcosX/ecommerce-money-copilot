@@ -198,3 +198,57 @@ def test_calculation_with_writing_task_still_reaches_model(monkeypatch):
     assert result["provider"] == "ai_gateway_live"
     assert "商品文案" in result["reply"]
     assert captured["context"]["calculation"]["unit_profit"] == 64
+
+
+@pytest.mark.parametrize(
+    "amounts,price,cost,profit",
+    [
+        ("售价999拿货1,200", 999, 1200, -201),
+        ("售价1,299.00元，拿货800元", 1299, 800, 499),
+        ("售价1.2万元，拿货8千元", 12000, 8000, 4000),
+        ("售价1.2万，成本8k", 12000, 8000, 4000),
+        ("售价￥1.5 K元，拿货1,000，运费10元，佣金5%", 1500, 1085, 415),
+        ("售价2,000,000，综合成本100万元", 2000000, 1000000, 1000000),
+        ("售价100元成本80元", 100, 80, 20),
+        ("售价99拿货40毛利多少", 99, 40, 59),
+        ("售价1，299元，拿货800元", 1299, 800, 499),
+        ("售价1,250.50元，拿货0.1万元，运费50.50元", 1250.5, 1050.5, 200),
+    ],
+)
+def test_complete_money_amounts(amounts, price, cost, profit):
+    result = runtime.run_companion_chat(
+        None, config(), player_id=None, message=amounts + "，算毛利"
+    )
+    assert result["provider"] == "verified_calculation"
+    calc = result["roi_calculation"]
+    assert (calc["selling_price"], calc["total_cost"], calc["unit_profit"]) == (price, cost, profit)
+    assert (calc["breakeven_roi"] is None) == (profit <= 0)
+    assert f"{profit:.2f} 元" in result["reply"]
+
+
+@pytest.mark.parametrize(
+    "amounts",
+    [
+        "售价1,20，拿货50",
+        "售价1,200,00，拿货50",
+        "售价1,200，500元，拿货50",
+        "售价1.2.3万，拿货50",
+        "售价100-120，拿货50",
+        "售价2万5，拿货50",
+        "售价100美元，拿货50元",
+        "售价1e3，拿货50",
+        "售价100，拿货50，运费1,2",
+        "售价100，拿货50，运费.5",
+        "售价100，拿货1, 200元",
+        "售价100，拿货50%，佣金5%",
+        "售价100，拿货50，佣金5万%",
+        "售价100，拿货50，运费2，运费改为1,0",
+        "售价100001万，拿货50",
+    ],
+)
+def test_ambiguous_amounts_require_clarification(amounts):
+    result = runtime.run_companion_chat(
+        None, config(), player_id=None, message=amounts + "，算毛利"
+    )
+    assert result["provider"] == "calculation_needs_input"
+    assert result["roi_calculation"] is None

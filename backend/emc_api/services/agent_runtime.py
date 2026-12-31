@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
-from ..errors import Forbidden, NotFound, ValidationFailed
+from ..errors import Forbidden, InvalidState, NotFound, ValidationFailed, VersionConflict
 from ..hashing import json_sha256
 from ..ids import ARTIFACT, PROJECT, VERIFICATION, has_prefix, new_id
 from ..models import (
@@ -28,6 +28,7 @@ from ..models import (
     ArtifactRevision,
     AuditEvent,
     BusinessProject,
+    Player,
     ReviewJob,
     VerificationReview,
     VerificationSubmission,
@@ -1338,6 +1339,12 @@ def tool_open_game_card(card_id: str, *, level_id: str | None = None) -> dict[st
     }
 
 
+def _lock_player_for_write(db: Session, player_id: str) -> None:
+    # Always lock the player before projects and artifacts, including direct tool calls.
+    if db.scalar(select(Player.id).where(Player.id == player_id).with_for_update()) is None:
+        raise NotFound("未找到对应的玩家")
+
+
 def tool_save_business_draft(
     db: Session,
     player_id: str | None,
@@ -1346,6 +1353,7 @@ def tool_save_business_draft(
     title: str | None = None,
     content: dict[str, Any] | None = None,
     project_id: str | None = None,
+    expected_draft: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """为当前登录玩家创建或更新指定关卡的经营草稿（绝不直接置为 approved）。"""
     if not player_id:
@@ -1360,7 +1368,8 @@ def tool_save_business_draft(
     if not raw_content:
         raise ValidationFailed.field(["content"], "请先提供要保存的方案正文")
 
-    now = utcnow()
+    _lock_player_for_write(db, player_id)
+    # Refresh ORM objects cached before the locking reads.
     project = db.scalars(
         select(BusinessProject)
         .where(
@@ -1368,11 +1377,14 @@ def tool_save_business_draft(
             BusinessProject.status == "active",
             *([BusinessProject.id == project_id] if project_id else []),
         )
-        .order_by(BusinessProject.updated_at.desc())
+        .order_by(BusinessProject.updated_at.desc(), BusinessProject.id.desc())
         .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).first()
     if project_id and project is None:
         raise NotFound("未找到对应的经营项目")
+    now = utcnow()
     if project is None:
         project = BusinessProject(
             id=new_id(PROJECT),
@@ -1397,13 +1409,26 @@ def tool_save_business_draft(
             Artifact.artifact_type == artifact_type,
             Artifact.status.in_(("draft", "rejected")),
         )
-        .order_by(Artifact.updated_at.desc())
+        .order_by(Artifact.updated_at.desc(), Artifact.id.desc())
         .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).first()
 
+    if expected_draft is not None and (
+        existing is None or (existing.id, existing.current_revision) != expected_draft
+    ):
+        raise VersionConflict()
     if existing is not None:
-        previous = db.get(ArtifactRevision, (existing.id, existing.current_revision))
-        raw_content = {**(previous.content if previous else {}), **raw_content}
+        previous = db.get(
+            ArtifactRevision,
+            (existing.id, existing.current_revision),
+            with_for_update=True,
+            populate_existing=True,
+        )
+        if previous is None:
+            raise InvalidState("成果当前版本内容不存在")
+        raw_content = {**previous.content, **raw_content}
     validated_content = validate_artifact_content(artifact_type, 1, raw_content)
     clean_title = (title or f"{LEVEL_GUIDES[clean_level]['deliverable_title']} 草稿").strip()[:200]
     content_hash = json_sha256(validated_content)
@@ -1953,6 +1978,7 @@ def run_companion_chat(
         word in clean_msg for word in ("生成", "整理", "帮我写")
     )
     draft_content: dict[str, Any] | None = None
+    draft_source: tuple[str, int] | None = None
     if player_id and want_save_draft:
         # Only explicit inline content is a payload; a save command is never a goal.
         inline = re.search(r"(?:保存草稿|帮我存|记入草稿)\s*[：:]\s*(.+)", clean_msg, re.S)
@@ -2004,6 +2030,7 @@ def run_companion_chat(
                     revision = db.get(ArtifactRevision, (existing.id, existing.current_revision))
                     if revision:
                         draft_content = dict(revision.content)
+                        draft_source = (existing.id, existing.current_revision)
     elif any(
         k in clean_msg
         for k in (
@@ -2094,6 +2121,11 @@ def run_companion_chat(
 
         memory["intimacy_score"] = guest_score("affinity", 25, 3)
         memory["patience_score"] = guest_score("patience", 80, 2 if len(clean_msg) >= 20 else 1)
+
+    # All context reads are complete. Release the read snapshot and connection
+    # before waiting for search or model I/O.
+    if player_id:
+        db.rollback()
 
     from .anysearch import search
 
@@ -2203,7 +2235,7 @@ def run_companion_chat(
         and not review_info
     ):
         llm_reply = (
-            "还不能可靠验算。请确认售价、拿货成本和费用明细；"
+            "还不能可靠验算。请确认售价、拿货成本和费用明细，金额请写明单位和完整数字；"
             "组合费用与单项费用是否重叠也需要说明，以免重复计费。"
         )
         llm_meta = {"provider": "calculation_needs_input", "model": "decimal-unit-roi-v1"}
@@ -2245,6 +2277,7 @@ def run_companion_chat(
     if player_id and want_save_draft:
         if live_plan:
             draft_content = {"planning_report": live_plan}
+            draft_source = None
         elif generate_draft:
             draft_content = None
         if draft_content:
@@ -2254,6 +2287,7 @@ def run_companion_chat(
                 level_id=target_level,
                 content=draft_content,
                 project_id=(shop_ctx.get("active_project") or {}).get("id"),
+                expected_draft=draft_source,
             )
             tool_traces.append(
                 {
@@ -2366,6 +2400,10 @@ def run_companion_chat(
     ssml = build_avatar_ssml(spoken_text, ka_intent=ka_intent)
 
     if player_id:
+        # Draft saves already hold this lock. At REPEATABLE READ the first
+        # consistent read must follow the lock so it sees the preceding turn.
+        if saved_draft is None:
+            _lock_player_for_write(db, player_id)
         memory = update_player_memory(
             db,
             player_id,
